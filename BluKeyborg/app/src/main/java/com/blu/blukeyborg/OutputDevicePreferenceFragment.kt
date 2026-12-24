@@ -405,6 +405,9 @@ class OutputDevicePreferenceFragment : PreferenceFragmentCompat() {
 
             "TR_WINLIN" to "Layout TR Windows/Linux",
             "TR_MAC" to "Layout TR Mac",
+
+            "PL_WIN" to "Layout PL Windows",
+            "PL_LINUX" to "Layout PL Linux",
 			
 			"TV_SAMSUNG" to "Layout for Samsung TV",
 			"TV_LG" to "Layout for LG TV",

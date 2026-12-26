@@ -55,10 +55,7 @@ class ShareSendPopupActivity : AppCompatActivity() {
             return
         }
 
-        // Hard limit (adjust as you want)
-        val limited = shared.take(512)
-
-        //previewTv.text = buildPreview(limited)
+        //previewTv.text = buildPreview(shared)
         statusTv.text = "Sending…"
 
         // Ensure a device exists
@@ -73,7 +70,7 @@ class ShareSendPopupActivity : AppCompatActivity() {
 
         if (alreadySecure) {
             connectedByShare = false
-            doSend(statusTv, limited)
+            doSend(statusTv, shared)
         } else {
             connectedByShare = true
             statusTv.text = "Connecting…"
@@ -85,7 +82,7 @@ class ShareSendPopupActivity : AppCompatActivity() {
 							autoCloseSoon()
 							return@runOnUiThread
 						}
-						doSend(statusTv, limited)
+						doSend(statusTv, shared)
 					}
 				}
 			)

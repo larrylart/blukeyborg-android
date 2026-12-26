@@ -94,6 +94,13 @@ object BleHub
 
 	// Idle disconnect timer (shared across UI + AIDL calls) - set at 5m/adjust or make configurable
 	private const val IDLE_DISCONNECT_MS = 5 * 60 * 1000L
+
+	// Text bytes per D0 frame. Framing adds 26 bytes, and Android 13+ refuses
+	// characteristic writes above 512; 150 also fits one ATT write at the MTU we request (185).
+	private const val MAX_STRING_CHUNK_BYTES = 150
+	// Room for a reconnect, handshake and write on top of the reply timeout
+	private const val SEND_WATCHDOG_EXTRA_MS = 20_000L
+	private val longSendInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
 	private val idleHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
 	private var idleDisconnectArmed = false
 
@@ -1716,6 +1723,7 @@ object BleHub
 		op: Int,
 		payload: ByteArray,
 		addressOverride: String? = null,
+		stillWanted: () -> Boolean = { true },
 		onResult: (Boolean, String?) -> Unit
 	) {
 		val addr = resolveTxAddress(addressOverride)
@@ -1774,6 +1782,9 @@ object BleHub
 				}
 				return
 			}
+
+			// The caller may have given up during a reconnect or a password prompt
+			if (!stillWanted()) { onResult(false, "Cancelled"); return }
 
 			val inner = byteArrayOf(op.toByte()) + u16le(payload.size) + payload
 			val b3 = wrapB3(inner)
@@ -1882,7 +1893,8 @@ object BleHub
 	//
 	//   1) Optionally append '\n' depending on Settings.
 	//   2) Compute MD5 of the exact bytes sent.
-	//   3) Send D0 (op=0xD0) with payload = raw string bytes.
+	//   3) Send D0 (op=0xD0) with payload = raw string bytes, one part
+	//      at a time (see splitForTyping); steps 2-5 repeat per part.
 	//   4) Wait for D1 (op=0xD1) payload = [status1][md5(16)].
 	//   5) Success if status == 0 and MD5 matches.
 	//
@@ -1901,11 +1913,27 @@ object BleHub
 
 		// add newline per setting
 		val raw = if (PreferencesUtil.sendNewLineAfterPassword(appCtx)) value + "\n" else value
-		val bytes = raw.toByteArray(Charsets.UTF_8)
+		val parts = splitForTyping(raw)
+
+		if (parts.size == 1) {
+			if (longSendInProgress.get()) onResult(false, "Previous text is still being sent")
+			else sendStringPart(parts[0], timeoutMs, onResult = onResult)
+			return
+		}
+		sendStringParts(parts, timeoutMs, onResult)
+	}
+
+	// One D0 -> D1 exchange. [stillWanted] is checked right before the write.
+	private fun sendStringPart(
+		bytes: ByteArray,
+		timeoutMs: Long,
+		stillWanted: () -> Boolean = { true },
+		onResult: (Boolean, String?) -> Unit
+	) {
 		val expectedMd5 = java.security.MessageDigest.getInstance("MD5").digest(bytes)
 
 		// Send D0
-		sendAppFrame(0xD0, bytes) { okW, errW ->
+		sendAppFrame(0xD0, bytes, stillWanted = stillWanted) { okW, errW ->
 			if (!okW) { onResult(false, errW); return@sendAppFrame }
 			// Expect D1: status1|md5[16]
 			awaitAppReply(timeoutMs, expectOp = 0xD1) { pay ->
@@ -1916,6 +1944,95 @@ object BleHub
 						 if (status == 0) null else "Non-zero status")
 			}
 		}
+	}
+
+	////////////////////////////////////////////////////////////////////
+	// Send a long text part by part. The dongle confirms a part after it
+	// has typed it, and only then the next one goes out.
+	//
+	// All parts must use the same secure session. If it drops, the rest is
+	// abandoned: after a reconnect the text could land in another window
+	// or on another dongle.
+	////////////////////////////////////////////////////////////////////
+	private fun sendStringParts(parts: List<ByteArray>, timeoutMs: Long, onResult: (Boolean, String?) -> Unit) {
+		// Two texts must never interleave
+		if (!longSendInProgress.compareAndSet(false, true)) {
+			onResult(false, "Previous text is still being sent")
+			return
+		}
+
+		val main = android.os.Handler(android.os.Looper.getMainLooper())
+		val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+		var confirmed = 0
+		var session: MtlsState? = null
+		lateinit var watchdog: Runnable
+
+		fun finish(ok: Boolean, err: String?) {
+			if (!finished.compareAndSet(false, true)) return
+			main.removeCallbacks(watchdog)
+			longSendInProgress.set(false)
+			onResult(ok, if (ok) null else
+				"${err ?: "Send failed"}. Confirmed $confirmed of ${parts.size} parts, the next one may be typed too")
+		}
+
+		// A dropped connection can discard pending callbacks, so do not rely on them alone
+		watchdog = Runnable {
+			ensureMgr().stopNotificationStream()
+			finish(false, "Timeout")
+		}
+
+		fun sendNext() {
+			val part = confirmed
+			main.removeCallbacks(watchdog)
+			main.postDelayed(watchdog, timeoutMs + SEND_WATCHDOG_EXTRA_MS)
+
+			if (part > 0 && (session == null || mtls !== session)) {
+				finish(false, "Connection lost")
+				return
+			}
+			try {
+				sendStringPart(parts[part], timeoutMs, stillWanted = { !finished.get() }) { ok, err ->
+					// Read here, in the reply callback, before anything can start a new session
+					if (part == 0) session = mtls
+					// Leave the BLE callback before starting the next write
+					main.post {
+						if (finished.get() || confirmed != part) return@post
+						if (!ok) { finish(false, err); return@post }
+						confirmed++
+						if (confirmed == parts.size) finish(true, null) else sendNext()
+					}
+				}
+			} catch (e: IllegalStateException) {
+				// wrapB3() throws when the session ended or its sequence numbers ran out
+				loge("sendStringParts: part $part failed", e)
+				finish(false, "Connection lost")
+			}
+		}
+
+		sendNext()
+	}
+
+	////////////////////////////////////////////////////////////////////
+	// Split text into parts of at most [maxBytes] UTF-8 bytes. Text that
+	// fits stays whole. Otherwise a part ends after its last newline if it
+	// has one, and never inside a character.
+	////////////////////////////////////////////////////////////////////
+	internal fun splitForTyping(text: String, maxBytes: Int = MAX_STRING_CHUNK_BYTES): List<ByteArray> {
+		val all = text.toByteArray(Charsets.UTF_8)
+		val out = ArrayList<ByteArray>()
+		var start = 0
+		while (all.size - start > maxBytes) {
+			var end = start + maxBytes
+			// 10xxxxxx is a UTF-8 continuation byte
+			while ((all[end].toInt() and 0xC0) == 0x80) end--
+			for (i in end - 1 downTo start) {
+				if (all[i] == '\n'.code.toByte()) { end = i + 1; break }
+			}
+			out.add(all.copyOfRange(start, end))
+			start = end
+		}
+		out.add(all.copyOfRange(start, all.size))
+		return out
 	}
 
 	////////////////////////////////////////////////////////////////////

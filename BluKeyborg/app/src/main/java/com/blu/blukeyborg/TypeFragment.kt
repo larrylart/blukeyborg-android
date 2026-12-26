@@ -113,16 +113,21 @@ class TypeFragment : Fragment(R.layout.fragment_type) {
         }
 
         BleHub.sendStringAwaitHash(value) { ok, err ->
-            requireActivity().runOnUiThread {
+            // A long text takes seconds to type; the user may have left this screen by now
+            activity?.runOnUiThread {
+                if (view == null) return@runOnUiThread
                 if (ok) {
                     appendHistory(value)
 					
 					// Android 7 IME quirk: clearing the Editable alone can leave composing text
 					// inside the keyboard's buffer, which reappears on next input.
 					inputEdit.post {
-						inputEdit.clearComposingText()
-						inputEdit.setText("")
-						inputEdit.setSelection(0)
+						// Keep anything the user typed while the text was being sent
+						if (inputEdit.text?.toString() == value) {
+							inputEdit.clearComposingText()
+							inputEdit.setText("")
+							inputEdit.setSelection(0)
+						}
 					}
 				
                 } else {
